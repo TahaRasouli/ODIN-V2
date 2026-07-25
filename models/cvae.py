@@ -1,0 +1,243 @@
+import pytorch_lightning as pl
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from metrics import ADE, FDE, SpeedViolation
+from models.local_encoder import LocalEncoder
+from models.global_interactor import GlobalInteractor
+from models.decoder import CVAEDecoder
+
+class CVAE(pl.LightningModule):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.save_hyperparameters()
+        
+        self.historical_steps = kwargs.get("historical_steps", 10)
+        self.future_steps = kwargs.get("future_steps", 20)
+        embed_dim = kwargs.get("embed_dim", 128)
+        
+        self.local_encoder = LocalEncoder(
+            historical_steps=self.historical_steps,
+            node_dim=8, edge_dim=2, embed_dim=embed_dim,
+            num_heads=8, dropout=0.1, num_temporal_layers=4,
+            local_radius=30.0
+        )
+        
+        self.global_interactor = GlobalInteractor(
+            historical_steps=self.historical_steps,
+            embed_dim=embed_dim, edge_dim=2,  
+            num_heads=8, num_layers=3, dropout=0.1
+        )
+        
+        self.decoder = CVAEDecoder(embed_dim=embed_dim, latent_dim=128, future_steps=self.future_steps)
+        self.speed_violation = SpeedViolation()
+
+    def forward(self, data):
+        # Sanitize everything just in case. A minority of agents in the raw NuPlan
+        # tracks have a genuine position discontinuity (track-ID glitch); finite-
+        # differencing that by dt amplifies it ~10x per derivative, landing at
+        # accelerations up to ~1e8. These are finite (nan_to_num alone won't touch
+        # them) but overflow fp16 on the very first Linear layer, so clamp to
+        # generous physical bounds too.
+        if hasattr(data, 'x'):
+            data.x = torch.clamp(torch.nan_to_num(data.x, nan=0.0, posinf=0.0, neginf=0.0), min=-1000.0, max=1000.0)
+        if hasattr(data, 'positions'):
+            data.positions = torch.clamp(torch.nan_to_num(data.positions, nan=0.0, posinf=0.0, neginf=0.0), min=-1000.0, max=1000.0)
+        if hasattr(data, 'velocities'):
+            data.velocities = torch.clamp(torch.nan_to_num(data.velocities, nan=0.0, posinf=0.0, neginf=0.0), min=-50.0, max=50.0)
+        if hasattr(data, 'accelerations'):
+            data.accelerations = torch.clamp(torch.nan_to_num(data.accelerations, nan=0.0, posinf=0.0, neginf=0.0), min=-20.0, max=20.0)
+        if hasattr(data, 'lane_vectors'):
+            data.lane_vectors = torch.nan_to_num(data.lane_vectors, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if self.hparams.get("rotate", True):
+            angles = getattr(data, 'rotate_angles', torch.zeros(data.num_nodes, device=self.device))
+            angles = torch.nan_to_num(angles, nan=0.0)
+            
+            rotate_mat = torch.empty(data.num_nodes, 2, 2, device=self.device)
+            sin_vals = torch.sin(angles)
+            cos_vals = torch.cos(angles)
+            rotate_mat[:, 0, 0] = cos_vals; rotate_mat[:, 0, 1] = -sin_vals
+            rotate_mat[:, 1, 0] = sin_vals; rotate_mat[:, 1, 1] = cos_vals
+            
+            if hasattr(data, 'y') and data.y is not None:
+                data.y = torch.nan_to_num(data.y, nan=0.0)
+                data.y = torch.bmm(data.y, rotate_mat)
+            data['rotate_mat'] = rotate_mat
+        else:
+            data['rotate_mat'] = None
+
+        local_embed = self.local_encoder(data=data)
+        global_embed = self.global_interactor(data=data, local_embed=local_embed)
+        return global_embed
+
+    def training_step(self, data, batch_idx):
+        context = self(data) 
+        num_agents = context.size(0)
+        
+        y_gt_clean = torch.nan_to_num(data.y, nan=0.0)
+        vel_gt = data.velocities[:, self.historical_steps:, :] if hasattr(data, "velocities") else torch.zeros_like(data.y)
+        vel_gt_clean = torch.nan_to_num(vel_gt, nan=0.0)
+        maneuver_labels = getattr(data, 'maneuver_labels', None)
+        
+        outputs_post, kld_loss = self.decoder(context, y_gt=y_gt_clean, vel_gt=vel_gt_clean, maneuver_labels=maneuver_labels)
+        outputs_prior, _ = self.decoder(context, y_gt=None, vel_gt=None, maneuver_labels=None)
+        
+        y_hat_prior = outputs_prior[..., :2]
+        
+        # FIX: Prevent FP32 overflow by capping predictions to physical map limits (+/- 1km)
+        y_hat_prior = torch.clamp(y_hat_prior, min=-1000.0, max=1000.0)
+        
+        y_gt_expanded = y_gt_clean.unsqueeze(1) 
+        
+        if hasattr(data, 'padding_mask') and data.padding_mask is not None:
+            raw_mask = data['padding_mask'][:, self.historical_steps:]
+            reg_mask = ~raw_mask
+        else:
+            reg_mask = torch.ones((num_agents, self.future_steps), dtype=torch.bool, device=self.device)
+
+        mask_expanded = reg_mask.unsqueeze(1)
+
+        diff = y_hat_prior - y_gt_expanded
+        err = torch.sqrt(torch.sum(diff ** 2, dim=-1) + 1e-6)
+        
+        err = err * mask_expanded
+        err = err.sum(dim=-1) / (mask_expanded.sum(dim=-1) + 1e-6) 
+        
+        min_err, _ = err.min(dim=1)
+        
+        # --- THE FIX: Ignore Ghost Agents that output NaN ---
+        valid_mask = (mask_expanded.sum(dim=-1).squeeze(1) > 0)
+        non_nan_mask = ~torch.isnan(min_err)
+        valid_agents = valid_mask & non_nan_mask
+        
+        if valid_agents.sum() > 0:
+            reconstruction_loss = min_err[valid_agents].mean()
+        else:
+            # DDP-SAFE FALLBACK: Scrub NaNs first, so 0.0 * NaN doesn't ruin the loss
+            safe_err = torch.nan_to_num(min_err, nan=0.0, posinf=0.0, neginf=0.0)
+            reconstruction_loss = 0.0 * safe_err.sum()
+            
+        kld_loss = torch.nan_to_num(kld_loss, nan=0.0)
+        kld_loss = torch.clamp(kld_loss, min=0.0, max=100.0) 
+        
+        loss = reconstruction_loss + (0.1 * kld_loss)
+        
+        self.log("train_variety_loss", reconstruction_loss, prog_bar=True, batch_size=data.num_graphs, sync_dist=True)
+        self.log("train_kld_loss", kld_loss, prog_bar=False, batch_size=data.num_graphs, sync_dist=True)
+        return loss
+
+    @torch.no_grad()
+    def validation_step(self, data, batch_idx):
+        context = self(data)
+        num_agents = context.size(0)
+        K = 6 
+        
+        outputs, _ = self.decoder(context, y_gt=None, vel_gt=None, maneuver_labels=None)
+        
+        y_hat = outputs[..., :2] 
+        
+        # FIX: Prevent FP32 overflow
+        y_hat = torch.clamp(y_hat, min=-1000.0, max=1000.0)
+        
+        y_gt = torch.nan_to_num(data.y, nan=0.0).unsqueeze(1) 
+        
+        diff = y_hat - y_gt
+        dist = torch.sqrt(torch.sum(diff ** 2, dim=-1) + 1e-6)
+        
+        if hasattr(data, 'padding_mask') and data.padding_mask is not None:
+            raw_mask = data['padding_mask'][:, self.historical_steps:]
+            reg_mask = ~raw_mask
+        else:
+            reg_mask = torch.ones((num_agents, self.future_steps), dtype=torch.bool, device=self.device)
+
+        mask_expanded = reg_mask.unsqueeze(1)
+        dist = dist * mask_expanded
+        
+        ade_per_mode = dist.sum(dim=-1) / (mask_expanded.sum(dim=-1) + 1e-6)
+        min_ade_per_agent, best_mode_indices = ade_per_mode.min(dim=1)
+        
+        # --- THE FIX: Ignore Ghost Agents that output NaN ---
+        valid_mask = (mask_expanded.sum(dim=-1).squeeze(1) > 0)
+        non_nan_mask = ~torch.isnan(min_ade_per_agent)
+        valid_agents = valid_mask & non_nan_mask
+        
+        val_minADE = torch.tensor(0.0, device=self.device)
+        val_minFDE = torch.tensor(0.0, device=self.device)
+        
+        if valid_agents.sum() > 0:
+            val_minADE = min_ade_per_agent[valid_agents].mean()
+            
+            last_valid_step_idx = reg_mask.long().sum(dim=1) - 1
+            last_valid_step_idx = torch.clamp(last_valid_step_idx, min=0)
+            idx_expanded = last_valid_step_idx.view(-1, 1, 1).expand(-1, K, 1)
+            
+            fde_per_mode = dist.gather(2, idx_expanded).squeeze(-1)
+            min_fde_per_agent, _ = fde_per_mode.min(dim=1)
+            val_minFDE = min_fde_per_agent[valid_agents].mean()
+
+            best_traj = y_hat[torch.arange(num_agents, device=self.device), best_mode_indices]
+            self.speed_violation.update(best_traj[valid_agents])
+
+            if hasattr(data, 'maneuver_labels') and data.maneuver_labels is not None:
+                for m in range(K):
+                    m_mask = (data.maneuver_labels == m) & valid_agents
+                    m_count = int(m_mask.sum())
+                    if m_count > 0:
+                        self.log(f"val_minADE_m{m}", min_ade_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
+                        self.log(f"val_minFDE_m{m}", min_fde_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
+
+        lane_correspondence_score = torch.tensor(1.0, device=self.device)
+        if hasattr(data, "lane_vectors") and data.lane_vectors.numel() > 0 and num_agents > 0:
+            best_ego_mode = best_mode_indices[0] 
+            ego_endpoints = y_hat[best_ego_mode, 0, -1] 
+            d_lanes = torch.sqrt(torch.sum((data.lane_vectors - ego_endpoints) ** 2, dim=-1) + 1e-6)
+            lane_correspondence_score = (d_lanes.min() < 3.0).float()
+
+        batch_size = data.num_graphs if hasattr(data, "num_graphs") else 1
+        
+        self.log("val_minADE", val_minADE, prog_bar=True, batch_size=batch_size, sync_dist=True)
+        self.log("val_minFDE", val_minFDE, prog_bar=True, batch_size=batch_size, sync_dist=True)
+        self.log("val_lane_corr", lane_correspondence_score, prog_bar=True, batch_size=batch_size, sync_dist=True)
+        # NOTE: torchmetrics.Metric already reduces across devices via dist_reduce_fx,
+        # so it's logged without sync_dist to avoid double-reduction.
+        self.log("val_speed_violation", self.speed_violation, prog_bar=False, batch_size=batch_size)
+
+    def on_validation_epoch_end(self):
+        metrics = self.trainer.callback_metrics
+        
+        if self.global_rank == 0:
+            ade = float(metrics.get('val_minADE', 0.0))
+            fde = float(metrics.get('val_minFDE', 0.0))
+            lane_corr = float(metrics.get('val_lane_corr', 0.0))
+            speed_viol = float(metrics.get('val_speed_violation', 0.0))
+            loss = float(metrics.get('train_variety_loss', 0.0))
+            
+            m_ades = [float(metrics.get(f'val_minADE_m{m}', 0.0)) for m in range(6)]
+            m_fdes = [float(metrics.get(f'val_minFDE_m{m}', 0.0)) for m in range(6)]
+            
+            maneuver_names = ["Keep Lane", "Left Turn", "Right Turn", "Lane Change Left", "Lane Change Right", "Off-Lane/Stationary"]
+            
+            ade_strings = [f"{name}: {m_ades[i]:.4f}" for i, name in enumerate(maneuver_names)]
+            fde_strings = [f"{name}: {m_fdes[i]:.4f}" for i, name in enumerate(maneuver_names)]
+            
+            print(f"\n==================== Epoch {self.current_epoch:03d} Summary ====================")
+            print(f"Overall Metrics | Variety Loss: {loss:.4f} | minADE: {ade:.4f} | minFDE: {fde:.4f} | Lane Corr: {lane_corr:.4f} | Speed Violation: {speed_viol:.4f}")
+            print("-" * 65)
+            print(f"minADE by Maneuver:")
+            for s in ade_strings: print(f"  - {s}")
+            print("-" * 65)
+            print(f"minFDE by Maneuver:")
+            for s in fde_strings: print(f"  - {s}")
+            print("=================================================================\n")
+
+    def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        # Scrub NaN/Inf grads to 0 *before* Lightning's global-norm clip runs, so one
+        # broken tensor can't poison total_norm and corrupt every other parameter's grad.
+        for p in self.parameters():
+            if p.grad is not None:
+                torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
+        self.clip_gradients(optimizer, gradient_clip_val=gradient_clip_val, gradient_clip_algorithm=gradient_clip_algorithm)
+
+    def configure_optimizers(self):
+        return torch.optim.AdamW(self.parameters(), lr=5e-4, weight_decay=1e-4)

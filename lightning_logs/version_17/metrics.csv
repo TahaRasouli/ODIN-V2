@@ -1,0 +1,2 @@
+step,epoch,train_kld_loss,train_variety_loss
+49,0,0.0,1.7443925142288208

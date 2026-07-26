@@ -17,6 +17,7 @@ from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer
 from nuplan.common.actor_state.state_representation import Point2D
+from shapely.geometry import LineString
 
 from utils import TemporalData
 
@@ -82,6 +83,69 @@ class NuPlanHiVTPreprocessor:
         connectors = map_api.get_all_map_objects(pt, SemanticMapLayer.LANE_CONNECTOR)
         if connectors: return connectors[0]
         return None
+
+    def _walk_lane_branches(self, start_lane, max_candidates, horizon_m, max_hops):
+        """BFS from `start_lane` along outgoing_edges, branching at forks. Returns a list
+        of raw (global-frame) coordinate-point lists, one per terminal branch."""
+        results = []
+        queue = [(start_lane, [], 0.0, 0)]
+        while queue and len(results) < max_candidates:
+            lane, coords, length, hops = queue.pop(0)
+            seg = list(lane.baseline_path.linestring.coords)
+            new_coords = coords + seg
+            new_length = length + lane.baseline_path.length
+            outgoing = lane.outgoing_edges
+            if not outgoing or new_length >= horizon_m or hops >= max_hops:
+                results.append(new_coords)
+                continue
+            for nxt in outgoing:
+                queue.append((nxt, new_coords, new_length, hops + 1))
+        return results[:max_candidates]
+
+    def _get_candidate_paths(self, pt9, origin_global, rot, ego_t9_local, map_api,
+                              max_candidates=6, path_points=10, horizon_m=45.0, max_hops=3):
+        """
+        Enumerate ego's currently-available drivable lane paths from its t9 position
+        (straight-ahead successor branches at forks, plus one candidate per adjacent
+        left/right lane), resampled to `path_points` points each via arc-length
+        interpolation. Stored relative to ego's own t9 position -- the SAME convention
+        as `data.y` (displacement from the agent's own t9 position), NOT `data.x`'s
+        frame-to-frame-delta convention.
+        Returns (candidate_paths [1, max_candidates, path_points, 2],
+                 candidate_mask [1, max_candidates] bool) -- one-per-scene fields,
+        matching the existing origin/theta/ego_speed convention in this preprocessor.
+        """
+        candidate_paths = torch.zeros(max_candidates, path_points, 2)
+        candidate_mask = torch.zeros(max_candidates, dtype=torch.bool)
+
+        start_lane = self._get_lane_or_connector(pt9, map_api)
+        raw_paths = []
+        if start_lane is not None:
+            raw_paths.extend(self._walk_lane_branches(start_lane, max_candidates, horizon_m, max_hops))
+            for neighbor in start_lane.adjacent_edges:
+                if neighbor is not None and len(raw_paths) < max_candidates:
+                    raw_paths.extend(self._walk_lane_branches(neighbor, max_candidates - len(raw_paths), horizon_m, max_hops))
+        raw_paths = raw_paths[:max_candidates]
+
+        for i, coords in enumerate(raw_paths):
+            if len(coords) < 2:
+                continue
+            line = LineString(coords)
+            if line.length <= 1e-6:
+                continue
+            distances = np.linspace(0.0, line.length, path_points)
+            pts_global = np.array([line.interpolate(d).coords[0] for d in distances], dtype=np.float32)
+            pts_global_t = torch.from_numpy(pts_global)
+            pts_local = torch.matmul(pts_global_t - origin_global, rot)
+            candidate_paths[i] = pts_local - ego_t9_local
+            candidate_mask[i] = True
+
+        if not candidate_mask.any():
+            # Fallback: single degenerate stationary candidate (all-zero, relative to
+            # ego's own t9 position) -- guarantees every scene has >=1 valid slot.
+            candidate_mask[0] = True
+
+        return candidate_paths.unsqueeze(0), candidate_mask.unsqueeze(0)
 
     def _classify_maneuver(self, x9, y9, h9, x_end, y_end, h_end, map_api) -> int:
         start_lane = self._get_lane_or_connector(Point2D(x9, y9), map_api)
@@ -329,7 +393,16 @@ class NuPlanHiVTPreprocessor:
 
         valid_nodes = (~padding[:, 9]).nonzero().squeeze(-1).tolist()
         lane_feats = self._get_map_features(map_api, origin, rot, valid_nodes, pos_local[valid_nodes, 9])
-        
+
+        if not padding[0, 9]:
+            ego_pt9_global = Point2D(float(trajs[0, 9, 0]), float(trajs[0, 9, 1]))
+            ego_candidate_paths, ego_candidate_mask = self._get_candidate_paths(
+                ego_pt9_global, origin, rot, pos_local[0, 9], map_api)
+        else:
+            ego_candidate_paths = torch.zeros(1, 6, 10, 2)
+            ego_candidate_mask = torch.zeros(1, 6, dtype=torch.bool)
+            ego_candidate_mask[0, 0] = True
+
         seq_id = hash(scenario.token) % ((sys.maxsize + 1) * 2)
 
         return TemporalData(
@@ -358,6 +431,8 @@ class NuPlanHiVTPreprocessor:
             accelerations=acc_local,
             extents=extents,
             maneuver_labels=maneuvers,
+            ego_candidate_paths=ego_candidate_paths,
+            ego_candidate_mask=ego_candidate_mask,
         )
 
     def process_all(self):

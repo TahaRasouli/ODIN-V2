@@ -15,6 +15,9 @@ def check_tensor_sanity(data, file_name):
     if torch.isnan(data.velocities).any(): issues.append("NaNs found in velocities")
     if torch.isnan(data.accelerations).any(): issues.append("NaNs found in accelerations")
     if torch.isnan(data.lane_vectors).any(): issues.append("NaNs found in lane vectors")
+    if hasattr(data, "ego_candidate_paths"):
+        if torch.isnan(data.ego_candidate_paths).any(): issues.append("NaNs found in ego_candidate_paths")
+        if not data.ego_candidate_mask.any(): issues.append("ego_candidate_mask has no valid candidate")
 
     # 2. Coordinate Frame Check (Ego at t=9 must be strictly [0, 0])
     ego_pos_t9 = data.positions[0, 9]
@@ -48,6 +51,24 @@ def plot_graph_scene(data, save_path):
         
         # Plot lane boundary segments
         ax.plot([start[0], end[0]], [start[1], end[1]], color='gray', alpha=0.5, linewidth=2)
+
+    # 1b. Plot ego candidate lane paths (frame A -- relative to ego's own t9 position,
+    # which is ~[0,0] in local frame, so these plot directly alongside `positions`).
+    # There's no precomputed "matched" candidate -- selection happens dynamically at
+    # train time from the actually-generated trajectories, not at preprocessing time.
+    if hasattr(data, "ego_candidate_paths") and hasattr(data, "ego_candidate_mask"):
+        cand_paths = data.ego_candidate_paths[0]   # [C, P, 2]
+        cand_mask = data.ego_candidate_mask[0]     # [C]
+        cmap = plt.get_cmap("tab10")
+        for c in range(cand_paths.shape[0]):
+            if not cand_mask[c]:
+                continue
+            pts = cand_paths[c]
+            ax.plot(pts[:, 0], pts[:, 1], color=cmap(c % 10), linestyle=':',
+                     linewidth=1.5, alpha=0.7, marker='x', markersize=4,
+                     label=f"candidate {c}")
+        if cand_mask.any():
+            ax.legend(loc='upper left', fontsize=6)
 
     # 2. Plot Agent Trajectories
     N = data.num_nodes

@@ -2,12 +2,12 @@ import pytorch_lightning as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from metrics import ADE, FDE, SpeedViolation
 from models.local_encoder import LocalEncoder
 from models.global_interactor import GlobalInteractor
 from models.decoder import CVAEDecoder
 from models.velocity_head import VelocityHead
 from models.collision_geometry import extract_blocking_agent_features
+from models.ego_trajectory_head import EgoTrajectoryHead
 
 class CVAE(pl.LightningModule):
     def __init__(self, **kwargs):
@@ -16,6 +16,7 @@ class CVAE(pl.LightningModule):
         
         self.historical_steps = kwargs.get("historical_steps", 10)
         self.future_steps = kwargs.get("future_steps", 20)
+        self.max_epochs = kwargs.get("max_epochs", 64)
         embed_dim = kwargs.get("embed_dim", 128)
         
         self.local_encoder = LocalEncoder(
@@ -32,12 +33,15 @@ class CVAE(pl.LightningModule):
         )
         
         self.decoder = CVAEDecoder(embed_dim=embed_dim, latent_dim=128, future_steps=self.future_steps)
-        self.speed_violation = SpeedViolation()
 
         self.velocity_horizon = kwargs.get("velocity_horizon", 10)
         self.velocity_loss_weight = kwargs.get("velocity_loss_weight", 0.1)
         self.velocity_head = VelocityHead(embed_dim=embed_dim, ego_traj_dim=self.future_steps * 2,
                                            horizon=self.velocity_horizon)
+
+        self.ego_traj_loss_weight = kwargs.get("ego_traj_loss_weight", 0.1)
+        self.ego_trajectory_head = EgoTrajectoryHead(embed_dim=embed_dim, path_points=10,
+                                                       future_steps=self.future_steps)
 
     def forward(self, data):
         # Sanitize everything just in case. A minority of agents in the raw NuPlan
@@ -78,13 +82,57 @@ class CVAE(pl.LightningModule):
         global_embed = self.global_interactor(data=data, local_embed=local_embed)
         return global_embed
 
-    def _velocity_head_step(self, data, context, y_hat, ego_best_mode):
-        """Shared by training_step/validation_step. y_hat: [N, K, future_steps, 2]
-        (already clamped to physical bounds), ego_best_mode: [G] mode index per scene."""
+    def _ego_trajectory_step(self, data, context):
+        """Ego-only, lane-conditioned trajectory generation. Deterministic multi-candidate
+        generator (no VAE/KLD) -- separate from, and does not affect, the shared all-agent
+        CVAEDecoder/variety-loss pathway. Generates one trajectory per currently-available
+        drivable lane near ego and picks whichever is closest to ego's actual future
+        (same "closest wins" idea as variety loss, scoped to ego + real lanes). The winner
+        feeds _velocity_head_step."""
         ego_rows = data.ptr[:-1]
         G = ego_rows.size(0)
 
-        ego_traj_body = y_hat[ego_rows, ego_best_mode]  # [G, future_steps, 2], attached
+        candidate_paths = torch.clamp(
+            torch.nan_to_num(data.ego_candidate_paths, nan=0.0, posinf=0.0, neginf=0.0),
+            min=-1000.0, max=1000.0)
+        _, C, P, _ = candidate_paths.shape
+
+        # Frame A -> B: the same per-node rotation data.y already gets in forward(), so
+        # the generator's target (data.y) and its lane input live in the same frame.
+        ego_rotate_mat = data.rotate_mat[ego_rows]
+        candidate_paths_body = torch.bmm(
+            candidate_paths.reshape(G, C * P, 2), ego_rotate_mat).reshape(G, C, P, 2)
+
+        y_hat_lanes = self.ego_trajectory_head(context[ego_rows], candidate_paths_body)
+        y_hat_lanes = torch.clamp(y_hat_lanes, min=-1000.0, max=1000.0)  # [G, C, future_steps, 2]
+
+        y_gt = torch.nan_to_num(data.y[ego_rows], nan=0.0).unsqueeze(1)
+        diff = y_hat_lanes - y_gt
+        err = torch.sqrt(torch.sum(diff ** 2, dim=-1) + 1e-6)  # [G, C, future_steps]
+
+        valid_future = ~data.padding_mask[ego_rows, self.historical_steps:self.historical_steps + self.future_steps]
+        err = err * valid_future.unsqueeze(1)
+        err = err.sum(dim=-1) / (valid_future.unsqueeze(1).sum(dim=-1) + 1e-6)  # [G, C]
+
+        err = err.masked_fill(~data.ego_candidate_mask, float('inf'))
+        min_err, best_lane_idx = err.min(dim=1)
+
+        finite_mask = torch.isfinite(min_err)
+        if finite_mask.any():
+            ego_traj_loss = min_err[finite_mask].mean()
+        else:
+            # DDP-SAFE FALLBACK: same pattern as the main reconstruction_loss fallback.
+            safe_err = torch.nan_to_num(min_err, nan=0.0, posinf=0.0, neginf=0.0)
+            ego_traj_loss = 0.0 * safe_err.sum()
+
+        best_traj_body = y_hat_lanes[torch.arange(G, device=y_hat_lanes.device), best_lane_idx]
+        return best_traj_body, ego_traj_loss
+
+    def _velocity_head_step(self, data, context, ego_traj_body):
+        """Shared by training_step/validation_step. ego_traj_body: [G, future_steps, 2]
+        (frame B, already selected by _ego_trajectory_step)."""
+        ego_rows = data.ptr[:-1]
+        G = ego_rows.size(0)
 
         # Geometry needs scene frame, but the decoder is trained against a per-node-
         # rotated frame (see data.y rotation in forward()); undo that rotation for the
@@ -174,15 +222,16 @@ class CVAE(pl.LightningModule):
         kld_loss = torch.nan_to_num(kld_loss, nan=0.0)
         kld_loss = torch.clamp(kld_loss, min=0.0, max=100.0)
 
-        ego_rows = data.ptr[:-1]
-        ego_err = torch.nan_to_num(err[ego_rows], nan=float('inf'))
-        ego_best_mode = ego_err.argmin(dim=1)
-        _, velocity_loss = self._velocity_head_step(data, context, y_hat_prior, ego_best_mode)
+        ego_traj_body, ego_traj_loss = self._ego_trajectory_step(data, context)
+        _, velocity_loss = self._velocity_head_step(data, context, ego_traj_body)
 
-        loss = reconstruction_loss + (0.1 * kld_loss) + (self.velocity_loss_weight * velocity_loss)
+        loss = (reconstruction_loss + (0.1 * kld_loss)
+                + (self.ego_traj_loss_weight * ego_traj_loss)
+                + (self.velocity_loss_weight * velocity_loss))
 
         self.log("train_variety_loss", reconstruction_loss, prog_bar=True, batch_size=data.num_graphs, sync_dist=True)
         self.log("train_kld_loss", kld_loss, prog_bar=False, batch_size=data.num_graphs, sync_dist=True)
+        self.log("train_ego_lane_loss", ego_traj_loss, prog_bar=True, batch_size=data.num_graphs, sync_dist=True)
         self.log("train_velocity_loss", velocity_loss, prog_bar=True, batch_size=data.num_graphs, sync_dist=True)
         return loss
 
@@ -235,9 +284,6 @@ class CVAE(pl.LightningModule):
             min_fde_per_agent, _ = fde_per_mode.min(dim=1)
             val_minFDE = min_fde_per_agent[valid_agents].mean()
 
-            best_traj = y_hat[torch.arange(num_agents, device=self.device), best_mode_indices]
-            self.speed_violation.update(best_traj[valid_agents])
-
             if hasattr(data, 'maneuver_labels') and data.maneuver_labels is not None:
                 for m in range(K):
                     m_mask = (data.maneuver_labels == m) & valid_agents
@@ -246,9 +292,9 @@ class CVAE(pl.LightningModule):
                         self.log(f"val_minADE_m{m}", min_ade_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
                         self.log(f"val_minFDE_m{m}", min_fde_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
 
-        ego_rows = data.ptr[:-1]
-        ego_best_mode = best_mode_indices[ego_rows]
-        _, val_velocity_loss = self._velocity_head_step(data, context, y_hat, ego_best_mode)
+        ego_traj_body, val_ego_traj_loss = self._ego_trajectory_step(data, context)
+        _, val_velocity_loss = self._velocity_head_step(data, context, ego_traj_body)
+        self.log("val_ego_lane_loss", val_ego_traj_loss, prog_bar=False, batch_size=data.num_graphs, sync_dist=True)
         self.log("val_velocity_loss", val_velocity_loss, prog_bar=False, batch_size=data.num_graphs, sync_dist=True)
 
         lane_correspondence_score = torch.tensor(1.0, device=self.device)
@@ -263,9 +309,6 @@ class CVAE(pl.LightningModule):
         self.log("val_minADE", val_minADE, prog_bar=True, batch_size=batch_size, sync_dist=True)
         self.log("val_minFDE", val_minFDE, prog_bar=True, batch_size=batch_size, sync_dist=True)
         self.log("val_lane_corr", lane_correspondence_score, prog_bar=True, batch_size=batch_size, sync_dist=True)
-        # NOTE: torchmetrics.Metric already reduces across devices via dist_reduce_fx,
-        # so it's logged without sync_dist to avoid double-reduction.
-        self.log("val_speed_violation", self.speed_violation, prog_bar=False, batch_size=batch_size)
 
     def on_validation_epoch_end(self):
         metrics = self.trainer.callback_metrics
@@ -274,8 +317,8 @@ class CVAE(pl.LightningModule):
             ade = float(metrics.get('val_minADE', 0.0))
             fde = float(metrics.get('val_minFDE', 0.0))
             lane_corr = float(metrics.get('val_lane_corr', 0.0))
-            speed_viol = float(metrics.get('val_speed_violation', 0.0))
             speed_mae = float(metrics.get('val_velocity_loss', 0.0))
+            ego_lane_loss = float(metrics.get('val_ego_lane_loss', 0.0))
             loss = float(metrics.get('train_variety_loss', 0.0))
             
             m_ades = [float(metrics.get(f'val_minADE_m{m}', 0.0)) for m in range(6)]
@@ -287,7 +330,7 @@ class CVAE(pl.LightningModule):
             fde_strings = [f"{name}: {m_fdes[i]:.4f}" for i, name in enumerate(maneuver_names)]
             
             print(f"\n==================== Epoch {self.current_epoch:03d} Summary ====================")
-            print(f"Overall Metrics | Variety Loss: {loss:.4f} | minADE: {ade:.4f} | minFDE: {fde:.4f} | Lane Corr: {lane_corr:.4f} | Speed Violation: {speed_viol:.4f} | Speed MAE: {speed_mae:.4f}")
+            print(f"Overall Metrics | Variety Loss: {loss:.4f} | minADE: {ade:.4f} | minFDE: {fde:.4f} | Lane Corr: {lane_corr:.4f} | Speed MAE: {speed_mae:.4f} | Ego Lane Loss: {ego_lane_loss:.4f}")
             print("-" * 65)
             print(f"minADE by Maneuver:")
             for s in ade_strings: print(f"  - {s}")
@@ -305,4 +348,6 @@ class CVAE(pl.LightningModule):
         self.clip_gradients(optimizer, gradient_clip_val=gradient_clip_val, gradient_clip_algorithm=gradient_clip_algorithm)
 
     def configure_optimizers(self):
-        return torch.optim.AdamW(self.parameters(), lr=5e-4, weight_decay=1e-4)
+        optimizer = torch.optim.AdamW(self.parameters(), lr=5e-4, weight_decay=1e-4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.max_epochs)
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}

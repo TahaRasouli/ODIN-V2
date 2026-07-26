@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--rotate", type=bool, default=True)
     parser.add_argument("--velocity_horizon", type=int, default=10)
     parser.add_argument("--velocity_loss_weight", type=float, default=0.1)
+    parser.add_argument("--ego_traj_loss_weight", type=float, default=0.1)
 
     args = parser.parse_args()
 

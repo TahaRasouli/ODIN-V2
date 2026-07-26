@@ -99,6 +99,11 @@ class NuPlanHiVTDataset(Dataset):
         data = torch.load(path)
         data = self._sanitize(data)
         assert isinstance(data, TemporalData)
+        assert hasattr(data, 'ego_candidate_paths') and hasattr(data, 'ego_candidate_mask'), (
+            f"{path} is missing ego_candidate_paths/ego_candidate_mask -- this .pt was preprocessed "
+            f"before the ego lane-conditioned trajectory head was added. Reprocess with the updated "
+            f"nuplan_preprocessor.py into a fresh output directory."
+        )
         return data
 
     @staticmethod

@@ -13,3 +13,4 @@ from models.local_encoder import TemporalEncoder
 from models.local_encoder import TemporalEncoderLayer
 from models.velocity_head import VelocityHead
 from models.collision_geometry import derive_headings, sat_collide, extract_blocking_agent_features
+from models.ego_trajectory_head import EgoTrajectoryHead

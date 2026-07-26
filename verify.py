@@ -45,8 +45,11 @@ EXPECTED_FIELDS = [
     "turn_directions", "traffic_controls", "lane_actor_index",
     "lane_actor_vectors", "seq_id", "av_index", "agent_index", "city",
     "origin", "theta", "ego_speed", "velocities", "accelerations",
-    "extents", "maneuver_labels",
+    "extents", "maneuver_labels", "ego_candidate_paths", "ego_candidate_mask",
 ]
+
+EGO_MAX_CANDIDATES = 6
+EGO_PATH_POINTS = 10
 
 
 class Report:
@@ -219,6 +222,29 @@ def check_file(path, radius=LOCAL_RADIUS):
             rep.err(f"edge_index shape {tuple(ei.shape)}, expected (2,E)")
         elif int(ei.max()) >= N or int(ei.min()) < 0:
             rep.err(f"edge_index references node out of [0,{N-1}]")
+
+    # --- ego candidate-path fields (lane-conditioned trajectory head) ---
+    ecp = present.get("ego_candidate_paths")
+    ecm = present.get("ego_candidate_mask")
+    if torch.is_tensor(ecp):
+        expect_shape = (1, EGO_MAX_CANDIDATES, EGO_PATH_POINTS, 2)
+        if tuple(ecp.shape) != expect_shape:
+            rep.err(f"ego_candidate_paths shape {tuple(ecp.shape)}, expected {expect_shape}")
+        if not _is_finite(ecp):
+            rep.err("ego_candidate_paths contains NaN/Inf")
+    if torch.is_tensor(ecm):
+        expect_shape = (1, EGO_MAX_CANDIDATES)
+        if tuple(ecm.shape) != expect_shape:
+            rep.err(f"ego_candidate_mask shape {tuple(ecm.shape)}, expected {expect_shape}")
+        if ecm.dtype != torch.bool:
+            rep.warn(f"ego_candidate_mask dtype is {ecm.dtype}, expected bool")
+        if not bool(ecm.any()):
+            rep.err("ego_candidate_mask has no valid candidate (fallback guarantee violated)")
+    if torch.is_tensor(ecp) and torch.is_tensor(ecm) and ecp.shape[:2] == ecm.shape:
+        # every masked-out slot should be exactly zero (the padding convention)
+        invalid_slots = ecp[~ecm.unsqueeze(-1).unsqueeze(-1).expand_as(ecp)]
+        if invalid_slots.numel() > 0 and float(invalid_slots.abs().max()) > 1e-5:
+            rep.warn("ego_candidate_paths has non-zero values in masked-out slots")
 
     # --- lane feature consistency ---
     lv = present.get("lane_vectors")

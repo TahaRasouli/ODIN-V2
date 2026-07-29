@@ -1,0 +1,33 @@
+# ODIN-V2's own model stack, installed ON TOP of nuplan_devkit_requirements.txt (see
+# setup_sim_env.sh for the exact order -- some of these steps can't be a plain
+# `pip install -r` because of index-url/find-links flags or install ordering constraints).
+#
+# Deliberately overrides nuplan-devkit's own pinned torch==1.9.0+cu111/
+# pytorch-lightning==1.3.8 (in its requirements_torch.txt -- NEVER install that file).
+# Safe because everything this project uses from nuplan-devkit (simulation, metrics,
+# scenario_builder) is pure Python with no torch-internals dependency; nuplan's own bundled
+# ML planners/training code become unimportable in this venv as an accepted, unused side
+# effect.
+
+pytorch-lightning==2.1.3
+lightning-fabric==2.1.3
+
+# torch itself: pip install torch==2.1.2 --index-url https://download.pytorch.org/whl/cu121
+
+# PyG extension libraries: pip install pyg-lib torch-scatter torch-sparse torch-cluster
+#   torch-spline-conv -f https://data.pyg.org/whl/torch-2.1.2+cu121.html
+torch_geometric==2.4.0
+
+numpy<2
+shapely
+pyquaternion
+tqdm
+rich
+
+# causal-conv1d intentionally OMITTED: models/mamba.py (this repo) is a pure-PyTorch Mamba
+# implementation (PytorchMambaBlock) with no causal_conv1d/mamba_ssm import at all, and this
+# machine has no nvcc to build it from source anyway. Not needed.
+
+# Final upgrade pass (jupyter/ipykernel compat + setuptools bump):
+#   pip install --upgrade "ipykernel>=6.29" "jupyter_server>=2.14" "pyzmq>=26" \
+#     "tornado>=6.4" "setuptools==68.2.2"

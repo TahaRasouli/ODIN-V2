@@ -103,6 +103,36 @@ class EgoTrajectoryModel(nn.Module):
         context = self.global_interactor(data=data, local_embed=local_embed)
         return context
 
+    def _masked_ego_context(self, data):
+        """Mirrors models/cvae.py's CVAE._masked_ego_context exactly (read there for the
+        full rationale) -- reimplemented here as new, independent code per this session's
+        isolation requirement, kept in sync with the original, already-validated
+        behavior. ego_trajectory_head was trained on this masked context (real current
+        speed/position + real cross-agent/lane interaction, but ego's own historical
+        *pattern* replaced by a constant-velocity extrapolation), not the raw context
+        _encode() produces -- feeding it the raw context here would be a train/inference
+        mismatch for this head specifically.
+        """
+        device = next(self.parameters()).device
+        ego_rows = data.ptr[:-1]
+        masked_data = data.clone()
+
+        last_x = masked_data.x[ego_rows, -1:, :]
+        last_vel = masked_data.velocities[ego_rows, self.historical_steps - 1:self.historical_steps, :]
+        last_pos = masked_data.positions[ego_rows, self.historical_steps - 1:self.historical_steps, :]
+
+        masked_data.x[ego_rows] = last_x.expand(-1, self.historical_steps, -1)
+        masked_data.x[ego_rows, 0] = 0.0
+        masked_data.velocities[ego_rows, :self.historical_steps] = last_vel.expand(-1, self.historical_steps, -1)
+        masked_data.accelerations[ego_rows, :self.historical_steps] = 0.0
+
+        steps_back = torch.arange(self.historical_steps - 1, -1, -1, device=device).view(1, -1, 1)
+        masked_data.positions[ego_rows, :self.historical_steps] = last_pos - steps_back * last_x
+
+        local_embed = self.local_encoder(data=masked_data)
+        context_masked = self.global_interactor(data=masked_data, local_embed=local_embed)
+        return context_masked[ego_rows]
+
     def forward(self, data):
         """Returns (context, y_hat_lanes, candidate_paths_body, ego_rows).
         y_hat_lanes / candidate_paths_body: [G, C, T, 2] and [G, C, P, 2], frame B
@@ -124,7 +154,8 @@ class EgoTrajectoryModel(nn.Module):
         candidate_paths_body = torch.bmm(
             candidate_paths.reshape(G, C * P, 2), ego_rotate_mat).reshape(G, C, P, 2)
 
-        y_hat_lanes = self.ego_trajectory_head(context[ego_rows], candidate_paths_body)
+        ego_context_masked = self._masked_ego_context(data)
+        y_hat_lanes = self.ego_trajectory_head(ego_context_masked, candidate_paths_body)
         y_hat_lanes = torch.clamp(y_hat_lanes, min=-1000.0, max=1000.0)  # [G, C, future_steps, 2]
 
         return context, y_hat_lanes, candidate_paths_body, ego_rows

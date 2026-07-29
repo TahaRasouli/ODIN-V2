@@ -82,6 +82,46 @@ class CVAE(pl.LightningModule):
         global_embed = self.global_interactor(data=data, local_embed=local_embed)
         return global_embed
 
+    def _masked_ego_context(self, data):
+        """Ego's GlobalInteractor embedding, but with ego's own historical *pattern*
+        replaced by a constant-velocity extrapolation of its current state -- keeps
+        current speed/position and full cross-agent/lane interaction awareness (built
+        from other agents' REAL history, untouched), strips ego's own past trajectory
+        shape. Motivation: in closed-loop deployment, ego's "history" becomes the
+        model's own past outputs fed back in a loop, which drifts out of the training
+        distribution and compounds error (the "ego-state shortcut"/"copycat" problem
+        documented in nuPlan closed-loop research) -- this is only used for
+        EgoTrajectoryHead's input, not the shared all-agent decoder or VelocityHead.
+
+        Requires a second local_encoder/global_interactor pass on a cloned batch: ego's
+        embedding isn't separable into "own history" + "neighbor interaction" post-hoc,
+        since local_embed is both the residual start AND ego's attention query in
+        GlobalInteractor -- removing history's influence means changing the input, not
+        editing the output.
+        """
+        ego_rows = data.ptr[:-1]
+        masked_data = data.clone()
+
+        last_x = masked_data.x[ego_rows, -1:, :]  # [G,1,2]
+        last_vel = masked_data.velocities[ego_rows, self.historical_steps - 1:self.historical_steps, :]  # [G,1,2]
+        last_pos = masked_data.positions[ego_rows, self.historical_steps - 1:self.historical_steps, :]  # [G,1,2]
+
+        masked_data.x[ego_rows] = last_x.expand(-1, self.historical_steps, -1)
+        masked_data.x[ego_rows, 0] = 0.0  # matches the hard x[:,0]=0 preprocessing convention
+        masked_data.velocities[ego_rows, :self.historical_steps] = last_vel.expand(-1, self.historical_steps, -1)
+        masked_data.accelerations[ego_rows, :self.historical_steps] = 0.0
+
+        # LocalEncoder builds per-timestep edge features from data.positions (not
+        # x/velocities/accelerations) -- left untouched, ego's real historical position
+        # would leak back in via neighbor_pos - ego_pos at every t. Backfill with a
+        # straight-line constant-velocity trace ending at ego's true current position.
+        steps_back = torch.arange(self.historical_steps - 1, -1, -1, device=data.x.device).view(1, -1, 1)
+        masked_data.positions[ego_rows, :self.historical_steps] = last_pos - steps_back * last_x
+
+        local_embed = self.local_encoder(data=masked_data)
+        context_masked = self.global_interactor(data=masked_data, local_embed=local_embed)
+        return context_masked[ego_rows]
+
     def _ego_trajectory_step(self, data, context):
         """Ego-only, lane-conditioned trajectory generation. Deterministic multi-candidate
         generator (no VAE/KLD) -- separate from, and does not affect, the shared all-agent
@@ -103,7 +143,8 @@ class CVAE(pl.LightningModule):
         candidate_paths_body = torch.bmm(
             candidate_paths.reshape(G, C * P, 2), ego_rotate_mat).reshape(G, C, P, 2)
 
-        y_hat_lanes = self.ego_trajectory_head(context[ego_rows], candidate_paths_body)
+        ego_context_masked = self._masked_ego_context(data)
+        y_hat_lanes = self.ego_trajectory_head(ego_context_masked, candidate_paths_body)
         y_hat_lanes = torch.clamp(y_hat_lanes, min=-1000.0, max=1000.0)  # [G, C, future_steps, 2]
 
         y_gt = torch.nan_to_num(data.y[ego_rows], nan=0.0).unsqueeze(1)
@@ -223,7 +264,18 @@ class CVAE(pl.LightningModule):
         kld_loss = torch.clamp(kld_loss, min=0.0, max=100.0)
 
         ego_traj_body, ego_traj_loss = self._ego_trajectory_step(data, context)
-        _, velocity_loss = self._velocity_head_step(data, context, ego_traj_body)
+        # VelocityHead trains on the GT trajectory here, not ego_traj_body (the model's
+        # own, still-converging generated trajectory) -- ego_trajectory_head is trained
+        # concurrently and is noisy early on, so using its output as VelocityHead's input
+        # makes VelocityHead chase a moving target instead of learning a stable mapping.
+        # validation_step deliberately keeps using ego_traj_body (see there) so val
+        # metrics stay an honest read of true end-to-end inference behavior, where GT is
+        # never available. Stage 2 (fine-tune on ego_traj_body once ego_trajectory_head
+        # has converged) is planned but not yet implemented -- see memory
+        # odin-v2-velocity-head-training-curriculum.
+        ego_rows = data.ptr[:-1]
+        gt_traj_body = torch.nan_to_num(data.y[ego_rows], nan=0.0)
+        _, velocity_loss = self._velocity_head_step(data, context, gt_traj_body)
 
         loss = (reconstruction_loss + (0.1 * kld_loss)
                 + (self.ego_traj_loss_weight * ego_traj_loss)
@@ -285,12 +337,21 @@ class CVAE(pl.LightningModule):
             val_minFDE = min_fde_per_agent[valid_agents].mean()
 
             if hasattr(data, 'maneuver_labels') and data.maneuver_labels is not None:
+                # Log every class on every rank unconditionally (even when this rank's
+                # shard has zero agents of class m this epoch) -- with DDP, a rank that
+                # skips self.log() for a rare class never registers that metric key,
+                # while another rank's shard might hit it, so callback_metrics ends up
+                # syncing a different set of keys per rank and DDP crashes with a
+                # collective mismatch (confirmed live: "Rank 1 ALLREDUCE seq 76 vs Rank
+                # 0 REDUCE seq 0"). A harmless zero-value/batch_size=1 fallback keeps the
+                # registered key set identical across ranks regardless of data content.
                 for m in range(K):
                     m_mask = (data.maneuver_labels == m) & valid_agents
                     m_count = int(m_mask.sum())
-                    if m_count > 0:
-                        self.log(f"val_minADE_m{m}", min_ade_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
-                        self.log(f"val_minFDE_m{m}", min_fde_per_agent[m_mask].mean(), batch_size=m_count, sync_dist=True)
+                    m_ade = min_ade_per_agent[m_mask].mean() if m_count > 0 else torch.tensor(0.0, device=self.device)
+                    m_fde = min_fde_per_agent[m_mask].mean() if m_count > 0 else torch.tensor(0.0, device=self.device)
+                    self.log(f"val_minADE_m{m}", m_ade, batch_size=max(m_count, 1), sync_dist=True)
+                    self.log(f"val_minFDE_m{m}", m_fde, batch_size=max(m_count, 1), sync_dist=True)
 
         ego_traj_body, val_ego_traj_loss = self._ego_trajectory_step(data, context)
         _, val_velocity_loss = self._velocity_head_step(data, context, ego_traj_body)

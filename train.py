@@ -70,7 +70,7 @@ def main():
     # Trainer Setup (DDP support)
 
     trainer = pl.Trainer(
-        strategy=DDPStrategy(find_unused_parameters=True),
+        strategy=DDPStrategy(find_unused_parameters=False),
         gradient_clip_val=5.0,
         accelerator="gpu",
         devices=args.devices,

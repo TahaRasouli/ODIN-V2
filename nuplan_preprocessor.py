@@ -21,6 +21,14 @@ from shapely.geometry import LineString
 
 from utils import TemporalData
 
+# Every tracked-object type except EGO (handled separately via scenario.get_ego_state_at_iteration) --
+# anything active on the road, dynamic or static, should be visible to the model, not just vehicles.
+RELEVANT_TRACKED_TYPES = {
+    TrackedObjectType.VEHICLE, TrackedObjectType.PEDESTRIAN, TrackedObjectType.BICYCLE,
+    TrackedObjectType.TRAFFIC_CONE, TrackedObjectType.BARRIER, TrackedObjectType.CZONE_SIGN,
+    TrackedObjectType.GENERIC_OBJECT,
+}
+
 class DummyWorker:
     """A mock worker to bypass NuPlan's multiprocessing requirements."""
     def __init__(self):
@@ -276,7 +284,7 @@ class NuPlanHiVTPreprocessor:
         for t in range(self.total_steps):
             objs = scenario.get_tracked_objects_at_iteration(t).tracked_objects
             for obj in objs:
-                if obj.tracked_object_type == TrackedObjectType.VEHICLE:
+                if obj.tracked_object_type in RELEVANT_TRACKED_TYPES:
                     tok = obj.track_token
                     pos.setdefault(tok, {})[t] = [obj.center.x, obj.center.y]
                     heads.setdefault(tok, {})[t] = obj.center.heading
